@@ -57,6 +57,20 @@ GOOGLE_TTS_KEY=your_google_tts_key_here
 4. Copy the key into `.env` as `GOOGLE_TTS_KEY`
 5. (Optional but recommended) Restrict the key to only the Cloud Text-to-Speech API
 
+### Usage limits
+
+The server limits how much of your keys the public can use (`middleware/usageLimits.js`):
+
+| Limit | Default | Env var |
+|-------|---------|---------|
+| API requests per visitor IP, per 10 minutes | 40 | `RATE_LIMIT_PER_10_MIN` |
+| Groq calls per day (all visitors) | 300 | `DAILY_GROQ_REQUEST_LIMIT` |
+| Google TTS characters per day (all visitors) | 25,000 | `DAILY_TTS_CHAR_LIMIT` |
+
+Per-request caps are set in `server.js`: 2 MB audio, 600 TTS characters, 15 turns per conversation, and 12 tasks per advice request. Advice for a whole plan is fetched in **one** request.
+
+These counters are in memory and reset on restart. Also set quotas in the Google Cloud and Groq consoles, which stop usage even if the app has a bug.
+
 ---
 
 ## 4. Run the dev server
@@ -69,7 +83,7 @@ This starts two processes side by side:
 
 | Process | Port | What it does |
 |---------|------|--------------|
-| Express backend | `3000` | Handles `/transcribe` and `/tts` API routes |
+| Express backend | `3000` | Handles `/transcribe`, `/tts` and `/advice` API routes |
 | Vite dev server | `5173` | Serves the React frontend, proxies API calls to Express |
 
 Open **[http://localhost:5173](http://localhost:5173)** in your browser.
