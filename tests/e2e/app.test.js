@@ -209,3 +209,27 @@ test("checking a task off strikes it through", async ({ page }) => {
   // (The CSS class name is hashed by CSS Modules so we can't target it directly.)
   await expect(checkbox).toBeChecked();
 });
+
+test("lets the user type to the duck instead of speaking", async ({ page }) => {
+  await mockTts(page);
+  await page.route("/chat", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        text: JSON.parse(route.request().postData()).text,
+        ducky: "And how much time do you have?",
+        schedule: null,
+        sessionId: "test-session-123",
+      }),
+    })
+  );
+  await page.goto("/");
+
+  await page.getByRole("button", { name: /or type instead/i }).click();
+  await page.getByRole("textbox", { name: /type a message/i }).fill("I need to study.");
+  await page.getByRole("button", { name: /^send$/i }).click();
+
+  await expect(page.getByText("And how much time do you have?")).toBeVisible();
+  await expect(page.getByText("I need to study.")).toBeVisible();
+});

@@ -3,8 +3,9 @@
 // Lets the user keep talking to the duck to refine their plan after the
 // initial schedule has been generated.
 //
-// When the server returns an updated schedule, onScheduleUpdate() is called
-// so SchedulePage can re-render the calendar and todo list.
+// The user can speak (default) or type. When the server returns an updated
+// schedule, onScheduleUpdate() is called so SchedulePage can re-render the
+// calendar and todo list.
 //
 // Props:
 //   onScheduleUpdate(schedule) — called when the duck returns an updated plan
@@ -14,6 +15,8 @@ import { useSession } from "../hooks/useSession.js";
 import { useRecorder } from "../hooks/useRecorder.js";
 import { useAudioPlayback } from "../hooks/useAudioPlayback.js";
 import DuckButton from "./DuckButton.jsx";
+import TextInput from "./TextInput.jsx";
+import { sendToDuck } from "../utils/duckApi.js";
 import styles from "./DuckPanel.module.css";
 
 export default function DuckPanel({ onScheduleUpdate }) {
@@ -44,28 +47,23 @@ export default function DuckPanel({ onScheduleUpdate }) {
       setPhase("processing");
       setStatusText("Updating your plan...");
       const blob = await stop();
-      if (blob) await sendToServer(blob);
+      if (blob) await sendTurn({ audio: blob });
     }
   }
 
-  async function sendToServer(blob) {
+  // Typed alternative to recording — same conversation, no microphone.
+  async function handleTypedMessage(text) {
+    if (phase !== "idle" && phase !== "error") return;
+    setDuckyReply("");
+    setPhase("processing");
+    setStatusText("Updating your plan...");
+    await sendTurn({ text });
+  }
+
+  // Sends one turn ({ audio } or { text }) to the server.
+  async function sendTurn(payload) {
     try {
-      const form = new FormData();
-      const ext = blob.type.includes("ogg") ? "ogg" : "webm";
-      form.append("audio", blob, `recording.${ext}`);
-
-      const res = await fetch("/transcribe", {
-        method: "POST",
-        headers: { "X-Session-Id": sessionId },
-        body: form,
-      });
-
-      // Limit and error responses carry a { error } message written for the user.
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Server error ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await sendToDuck(sessionId, payload);
 
       setDuckyReply(data.ducky);
 
@@ -108,6 +106,12 @@ export default function DuckPanel({ onScheduleUpdate }) {
         isPlaying={isPlaying}
         size="small"
         ariaLabel={isRecording ? "Stop recording" : "Speak to the duck"}
+      />
+
+      <TextInput
+        onSubmit={handleTypedMessage}
+        disabled={phase === "recording" || phase === "processing" || phase === "speaking"}
+        placeholder="Change the plan..."
       />
 
       <p className={`${styles.status} ${phase === "error" ? styles.error : ""}`}>

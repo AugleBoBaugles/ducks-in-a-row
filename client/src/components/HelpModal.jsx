@@ -9,7 +9,7 @@ import Modal from "./Modal.jsx";
 import styles from "./HelpModal.module.css";
 
 const STEPS = [
-  { n: "1", label: "Start talking", text: "Click the duck to start recording. Click again to stop." },
+  { n: "1", label: "Start talking", text: "Click the duck to start recording. Click again to stop. Prefer to type? Click \"or type instead\" under the duck." },
   { n: "2", label: "Answer his questions", text: "Tell Mortimer what you need to get done — tasks, rough durations, energy level. He'll ask follow-up questions across a few turns." },
   { n: "3", label: "Get your schedule", text: "Once he has enough, he builds a realistic day plan with breaks included." },
   { n: "4", label: "Explore the schedule", text: "Click any task card for Mortimer's tips on tackling it. Hover a calendar block to highlight the matching task." },

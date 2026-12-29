@@ -4,6 +4,7 @@
 // Flow:
 //   1. User clicks the duck → mic starts recording
 //   2. User clicks again → recording stops, audio sent to /transcribe
+//      (or the user types instead → text sent to /chat)
 //   3. Server returns the duck's reply text + optional schedule JSON
 //   4. Reply is played via TTS (/tts endpoint) and shown as text
 //   5. If a schedule is returned, call onScheduleReady() to switch pages
@@ -17,6 +18,8 @@ import { useSession } from "../hooks/useSession.js";
 import { useRecorder } from "../hooks/useRecorder.js";
 import { useAudioPlayback } from "../hooks/useAudioPlayback.js";
 import DuckButton from "../components/DuckButton.jsx";
+import TextInput from "../components/TextInput.jsx";
+import { sendToDuck } from "../utils/duckApi.js";
 import styles from "./ConversationPage.module.css";
 
 const MOCK_SCHEDULE = {
@@ -67,11 +70,7 @@ export default function ConversationPage({ onScheduleReady, onReset }) {
 
     if (!isRecording) {
       // ---- START RECORDING ----
-      setHasStarted(true);
-      if (duckyReply) {
-        setChatHistory((h) => [...h, { role: "duck", text: duckyReply }]);
-      }
-      setDuckyReply("");
+      beginTurn();
 
       try {
         // start() awaits mic permission, then recording begins
@@ -90,30 +89,33 @@ export default function ConversationPage({ onScheduleReady, onReset }) {
 
       // stop() resolves with the audio Blob once MediaRecorder finishes flushing
       const blob = await stop();
-      if (blob) await sendToServer(blob);
+      if (blob) await sendTurn({ audio: blob });
     }
   }
 
-  async function sendToServer(blob) {
+  // Typed alternative to recording — same conversation, no microphone.
+  async function handleTypedMessage(text) {
+    if (phase !== "idle" && phase !== "error") return;
+    beginTurn();
+    setPhase("processing");
+    setStatusText("The duck is thinking...");
+    await sendTurn({ text });
+  }
+
+  // Moves the current reply into the history before the user's next turn.
+  function beginTurn() {
+    setHasStarted(true);
+    if (duckyReply) {
+      setChatHistory((h) => [...h, { role: "duck", text: duckyReply }]);
+    }
+    setDuckyReply("");
+  }
+
+  // Sends one turn ({ audio } or { text }) with the session ID so the server
+  // can retrieve this conversation's history.
+  async function sendTurn(payload) {
     try {
-      // Build a multipart form upload with the audio file
-      const form = new FormData();
-      const ext = blob.type.includes("ogg") ? "ogg" : "webm";
-      form.append("audio", blob, `recording.${ext}`);
-
-      // Include the session ID so the server can retrieve this conversation's history
-      const res = await fetch("/transcribe", {
-        method: "POST",
-        headers: { "X-Session-Id": sessionId },
-        body: form,
-      });
-
-      // Limit and error responses carry a { error } message written for the user.
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Server error ${res.status}`);
-      }
-      const data = await res.json();
+      const data = await sendToDuck(sessionId, payload);
 
       if (data.text) setChatHistory((h) => [...h, { role: "user", text: data.text }]);
       setDuckyReply(data.ducky);
@@ -168,6 +170,11 @@ export default function ConversationPage({ onScheduleReady, onReset }) {
           isPlaying={isPlaying}
           size="large"
           ariaLabel={isRecording ? "Stop recording" : "Start speaking"}
+        />
+
+        <TextInput
+          onSubmit={handleTypedMessage}
+          disabled={phase === "recording" || phase === "processing" || phase === "speaking"}
         />
 
         {!hasStarted && (
