@@ -108,7 +108,11 @@ export default function ConversationPage({ onScheduleReady, onReset }) {
         body: form,
       });
 
-      if (!res.ok) throw new Error(`Server error ${res.status}`);
+      // Limit and error responses carry a { error } message written for the user.
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Server error ${res.status}`);
+      }
       const data = await res.json();
 
       if (data.text) setChatHistory((h) => [...h, { role: "user", text: data.text }]);
@@ -127,7 +131,7 @@ export default function ConversationPage({ onScheduleReady, onReset }) {
 
     } catch (err) {
       setPhase("error");
-      setStatusText(`Something went wrong: ${err.message}`);
+      setStatusText(err.message);
     }
   }
 

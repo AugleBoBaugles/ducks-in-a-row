@@ -5,6 +5,10 @@
 //   1. Serve the React frontend build (or proxy in dev — see client/vite.config.js)
 //   2. POST /transcribe — receives audio, runs Whisper + LLM, returns response
 //   3. POST /tts       — takes text, returns Google TTS audio as base64
+//   4. POST /advice    — returns Mortimer's tips for a task
+//
+// Every API route is rate limited and counted against a daily budget
+// (middleware/usageLimits.js) so a public deployment can't drain the host's keys.
 //
 // Services do the actual API work; this file just wires them together.
 // =============================================================================
@@ -19,16 +23,41 @@ import "dotenv/config";
 import { transcribeAudio } from "./services/transcription.js";
 import { askRubberDucky, getTaskAdvice } from "./services/rubberDucky.js";
 import { synthesizeSpeech } from "./services/tts.js";
+import {
+  perIpLimiter,
+  groqBudget,
+  ttsCharBudget,
+  requireBudget,
+  RESTING_MESSAGE,
+} from "./middleware/usageLimits.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 3000;
+// Hosts like Render assign the port through the PORT env var.
+const PORT = process.env.PORT || 3000;
 const app = express();
 
+// Behind a host's load balancer, the visitor's real IP is in X-Forwarded-For.
+// Trusting one proxy hop lets the per-IP rate limiter see real IPs instead of
+// lumping every visitor together under the load balancer's IP.
+app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1));
+
+// -----------------------------------------------------------------------------
+// INPUT LIMITS
+// Keep every request small so no single call can burn much of the budget.
+// -----------------------------------------------------------------------------
+const MAX_AUDIO_BYTES    = 2 * 1024 * 1024; // ~several minutes of webm/opus speech
+const MAX_TTS_CHARS      = 600;             // duck replies are short by design
+const MAX_HISTORY_TURNS  = 15;              // user+duck exchanges per session
+const MAX_SESSIONS       = 500;             // oldest sessions are dropped first
+const SESSION_TTL_MS     = 60 * 60 * 1000;  // idle sessions expire after 1 hour
+
+// Sent to the client on unexpected failures. Real details go to the server log.
+const GENERIC_ERROR = "The duck is having trouble right now. Try again in a moment.";
+
 // Multer stores the uploaded audio file in memory as a Buffer.
-// 25 MB matches Groq Whisper's max file size.
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  limits: { fileSize: MAX_AUDIO_BYTES },
 });
 
 
@@ -40,16 +69,42 @@ const upload = multer({
 //
 // Note: this is in-memory, so sessions are lost on server restart.
 // Fine for a demo; a real app would use Redis or a database.
+// Sessions are capped in number and expire when idle so memory stays bounded.
 // -----------------------------------------------------------------------------
-const sessions = new Map(); // sessionId → message[]
+const sessions = new Map(); // sessionId → { history: message[], lastSeen: ms }
+
+function saveSession(sessionId, history) {
+  // Delete first so re-inserting moves this session to the end (newest).
+  sessions.delete(sessionId);
+  sessions.set(sessionId, { history, lastSeen: Date.now() });
+
+  // Map iterates in insertion order, so the first key is the oldest session.
+  while (sessions.size > MAX_SESSIONS) {
+    sessions.delete(sessions.keys().next().value);
+  }
+}
+
+function pruneIdleSessions() {
+  const cutoff = Date.now() - SESSION_TTL_MS;
+  for (const [id, session] of sessions) {
+    if (session.lastSeen < cutoff) sessions.delete(id);
+  }
+}
+
+// unref() so this timer never keeps the process (or a test run) alive.
+setInterval(pruneIdleSessions, 10 * 60 * 1000).unref();
 
 
 // -----------------------------------------------------------------------------
 // MIDDLEWARE
 // -----------------------------------------------------------------------------
 
-// Parse JSON request bodies (used by the /tts route)
-app.use(express.json());
+// Parse JSON request bodies (used by /tts and /advice). Small cap — no
+// legitimate request needs more than a few KB.
+app.use(express.json({ limit: "16kb" }));
+
+// Rate limit every API route per visitor IP.
+app.use(["/transcribe", "/tts", "/advice"], perIpLimiter);
 
 // Serve the built React app from client/dist in production.
 // In dev, Vite runs on its own port and proxies API requests here.
@@ -69,15 +124,46 @@ app.use(express.static(path.join(__dirname, "client", "dist")));
 //   schedule  — parsed schedule object, or null if the duck isn't ready yet
 //   sessionId — echo back so the client can store it on first contact
 // -----------------------------------------------------------------------------
-app.post("/transcribe", upload.single("audio"), async (req, res) => {
+// Multer throws when the upload is over MAX_AUDIO_BYTES; turn that into a
+// friendly 413 instead of Express's default HTML error page.
+function uploadAudio(req, res, next) {
+  upload.single("audio")(req, res, (err) => {
+    if (err?.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ error: "That recording is too long. Keep it brief." });
+    }
+    next(err);
+  });
+}
+
+app.post("/transcribe", uploadAudio, async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: "No audio file uploaded." });
   }
 
   // Retrieve or create a session ID. The client sends X-Session-Id after the
   // first request; on first contact the header won't be present so we create one.
-  const sessionId = req.headers["x-session-id"] || randomUUID();
-  const history = sessions.get(sessionId) || [];
+  // Ignore anything that isn't a reasonable ID so headers can't bloat memory.
+  const headerId = req.headers["x-session-id"];
+  const sessionId = typeof headerId === "string" && /^[\w-]{8,64}$/.test(headerId)
+    ? headerId
+    : randomUUID();
+  const history = sessions.get(sessionId)?.history || [];
+
+  // Long conversations cost more per turn (the whole history is resent), so
+  // cap them. Checked before calling any API so it costs nothing.
+  if (history.length >= MAX_HISTORY_TURNS * 2) {
+    return res.json({
+      text: "",
+      ducky: "We have talked a long while. Start over, and we will begin fresh.",
+      schedule: null,
+      sessionId,
+    });
+  }
+
+  // Count this request against today's budget for the host's Groq key.
+  if (!groqBudget.tryConsume()) {
+    return res.status(429).json({ error: RESTING_MESSAGE });
+  }
 
   try {
     // Step 1: Speech → Text
@@ -108,7 +194,7 @@ app.post("/transcribe", upload.single("audio"), async (req, res) => {
 
     // Step 3: Append this turn to the session history so the next request
     // has full context of what was said before.
-    sessions.set(sessionId, [
+    saveSession(sessionId, [
       ...history,
       { role: "user",      content: text  },
       { role: "assistant", content: reply },
@@ -117,8 +203,9 @@ app.post("/transcribe", upload.single("audio"), async (req, res) => {
     res.json({ text, ducky: reply, schedule, sessionId });
 
   } catch (err) {
+    // Log the real error, but don't send provider error details to the public.
     console.error(`[${sessionId.slice(0, 8)}] Error:`, err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: GENERIC_ERROR });
   }
 });
 
@@ -134,12 +221,16 @@ app.post("/advice", async (req, res) => {
   const { taskName, priority, duration } = req.body;
   if (!taskName) return res.status(400).json({ error: "taskName is required." });
 
+  if (!groqBudget.tryConsume()) {
+    return res.status(429).json({ error: RESTING_MESSAGE });
+  }
+
   try {
     const advice = await getTaskAdvice(taskName, priority || "medium", duration || 30);
     res.json({ advice });
   } catch (err) {
     console.error("Advice error:", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: GENERIC_ERROR });
   }
 });
 
@@ -153,20 +244,32 @@ app.post("/advice", async (req, res) => {
 //
 // The client decodes this and plays it back through an <audio> element.
 // -----------------------------------------------------------------------------
-app.post("/tts", async (req, res) => {
-  const { text } = req.body;
-  if (!text) {
+// Google bills TTS per character, so validate length before spending any.
+function validateTtsText(req, res, next) {
+  const text = req.body?.text;
+  if (typeof text !== "string" || !text.trim()) {
     return res.status(400).json({ error: "No text provided." });
   }
-
-  try {
-    const audioContent = await synthesizeSpeech(text);
-    res.json({ audioContent });
-  } catch (err) {
-    console.error("TTS error:", err.message);
-    res.status(500).json({ error: err.message });
+  if (text.length > MAX_TTS_CHARS) {
+    return res.status(413).json({ error: `Text is limited to ${MAX_TTS_CHARS} characters.` });
   }
-});
+  next();
+}
+
+app.post(
+  "/tts",
+  validateTtsText,
+  requireBudget(ttsCharBudget, (req) => req.body.text.length),
+  async (req, res) => {
+    try {
+      const audioContent = await synthesizeSpeech(req.body.text);
+      res.json({ audioContent });
+    } catch (err) {
+      console.error("TTS error:", err.message);
+      res.status(500).json({ error: GENERIC_ERROR });
+    }
+  }
+);
 
 
 // -----------------------------------------------------------------------------

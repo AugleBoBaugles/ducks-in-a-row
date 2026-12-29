@@ -32,6 +32,7 @@ vi.mock("../../services/tts.js", () => ({
 // Import the mocked service functions so individual tests can override them
 const { transcribeAudio } = await import("../../services/transcription.js");
 const { askRubberDucky } = await import("../../services/rubberDucky.js");
+const { groqBudget, ttsCharBudget } = await import("../../middleware/usageLimits.js");
 const { synthesizeSpeech } = await import("../../services/tts.js");
 
 // Import the Express app — the server file starts listening, but supertest
@@ -127,8 +128,49 @@ describe("POST /transcribe", () => {
       .post("/transcribe")
       .attach("audio", FAKE_AUDIO, { filename: "r.webm", contentType: "audio/webm" });
 
+    // Provider error details stay in the server log, not the response.
     expect(res.status).toBe(500);
-    expect(res.body.error).toBe("Groq API down");
+    expect(res.body.error).not.toContain("Groq");
+  });
+
+  it("returns 413 when the recording is over the size limit", async () => {
+    const res = await request(app)
+      .post("/transcribe")
+      .attach("audio", Buffer.alloc(3 * 1024 * 1024), { filename: "r.webm", contentType: "audio/webm" });
+
+    expect(res.status).toBe(413);
+    expect(transcribeAudio).not.toHaveBeenCalled();
+  });
+
+  it("stops calling the APIs once a session hits the turn limit", async () => {
+    for (let i = 0; i < 15; i++) {
+      await request(app)
+        .post("/transcribe")
+        .set("X-Session-Id", "long-session-123")
+        .attach("audio", FAKE_AUDIO, { filename: "r.webm", contentType: "audio/webm" });
+    }
+    vi.clearAllMocks();
+
+    const res = await request(app)
+      .post("/transcribe")
+      .set("X-Session-Id", "long-session-123")
+      .attach("audio", FAKE_AUDIO, { filename: "r.webm", contentType: "audio/webm" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ducky).toContain("Start over");
+    expect(transcribeAudio).not.toHaveBeenCalled();
+  });
+
+  it("returns 429 once the daily Groq budget is spent", async () => {
+    while (groqBudget.tryConsume()) { /* drain */ }
+
+    const res = await request(app)
+      .post("/transcribe")
+      .attach("audio", FAKE_AUDIO, { filename: "r.webm", contentType: "audio/webm" });
+
+    groqBudget.reset();
+    expect(res.status).toBe(429);
+    expect(transcribeAudio).not.toHaveBeenCalled();
   });
 });
 
@@ -160,6 +202,22 @@ describe("POST /tts", () => {
       .send({ text: "Hello." });
 
     expect(res.status).toBe(500);
-    expect(res.body.error).toBe("Google API key invalid");
+    expect(res.body.error).not.toContain("Google");
+  });
+
+  it("returns 413 when text is over the character limit", async () => {
+    const res = await request(app).post("/tts").send({ text: "a".repeat(601) });
+    expect(res.status).toBe(413);
+    expect(synthesizeSpeech).not.toHaveBeenCalled();
+  });
+
+  it("returns 429 once the daily character budget is spent", async () => {
+    while (ttsCharBudget.tryConsume(100)) { /* drain */ }
+
+    const res = await request(app).post("/tts").send({ text: "a".repeat(200) });
+
+    ttsCharBudget.reset();
+    expect(res.status).toBe(429);
+    expect(synthesizeSpeech).not.toHaveBeenCalled();
   });
 });
