@@ -10,12 +10,14 @@
 //   onScheduleUpdated — called when the duck refines the plan mid-conversation
 //   onReset()         — clears session and returns to the conversation page
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import ScheduleCalendar from "../components/ScheduleCalendar.jsx";
 import TodoList from "../components/TodoList.jsx";
 import DuckPanel from "../components/DuckPanel.jsx";
 import TaskDetailModal from "../components/TaskDetailModal.jsx";
 import styles from "./SchedulePage.module.css";
+
+const ADVICE_FALLBACK = ["Even I don't have wisdom for everything right now."];
 
 export default function SchedulePage({ schedule, onScheduleUpdated, onReset }) {
   const [tasks, setTasks] = useState(schedule.tasks);
@@ -23,29 +25,41 @@ export default function SchedulePage({ schedule, onScheduleUpdated, onReset }) {
   const [lineCoords, setLineCoords] = useState(null);
   const [selectedTask, setSelectedTask] = useState(null);
   const [taskNotes, setTaskNotes] = useState({});
-  const [taskAdvice, setTaskAdvice] = useState({});
+  // Advice for every task in the current plan: null until fetched, then
+  // { [taskId]: string[] }. Fetched once per schedule in a single request.
+  const [taskAdvice, setTaskAdvice] = useState(null);
+  const adviceRequested = useRef(false);
 
   function handleNoteChange(taskId, note) {
     setTaskNotes((prev) => ({ ...prev, [taskId]: note }));
   }
 
-  // Fetch advice for a task the first time its modal is opened.
-  // Using useCallback so handleTaskClick has a stable reference.
+  // The first time any task is opened, fetch advice for ALL tasks in one call.
+  // Later opens reuse the result, so a plan costs at most one /advice request.
+  const fetchAllAdvice = useCallback((taskList) => {
+    if (adviceRequested.current) return;
+    adviceRequested.current = true;
+    fetch("/advice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tasks: taskList.map(({ id, name, priority, duration }) => ({ id, name, priority, duration })),
+      }),
+    })
+      .then((r) => r.ok ? r.json() : Promise.reject(r.status))
+      .then((data) => setTaskAdvice(data.advice || {}))
+      .catch(() => setTaskAdvice({}));
+  }, []);
+
   const handleTaskClick = useCallback((task) => {
     setSelectedTask(task);
-    setTaskAdvice((prev) => {
-      if (prev[task.id] !== undefined) return prev;
-      fetch("/advice", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ taskName: task.name, priority: task.priority, duration: task.duration }),
-      })
-        .then((r) => r.ok ? r.json() : Promise.reject(r.status))
-        .then((data) => setTaskAdvice((p) => ({ ...p, [task.id]: data.advice || [] })))
-        .catch(() => setTaskAdvice((p) => ({ ...p, [task.id]: ["Even I don't have wisdom for everything right now."] })));
-      return { ...prev, [task.id]: [] }; // mark as loading (empty array → "thinking...")
-    });
-  }, []);
+    fetchAllAdvice(tasks);
+  }, [fetchAllAdvice, tasks]);
+
+  // undefined → still loading ("thinking..."); otherwise the bullets or a fallback.
+  const selectedAdvice = !selectedTask || taskAdvice === null
+    ? undefined
+    : taskAdvice[selectedTask.id]?.length ? taskAdvice[selectedTask.id] : ADVICE_FALLBACK;
 
   // When a calendar block is hovered, measure the block and its matching task item
   // and compute the bezier endpoints for the connecting line.
@@ -78,6 +92,9 @@ export default function SchedulePage({ schedule, onScheduleUpdated, onReset }) {
   // Called by DuckPanel when a follow-up conversation updates the plan
   function handleScheduleUpdate(newSchedule) {
     setTasks(newSchedule.tasks);
+    // A new plan means new tasks — the old advice no longer applies.
+    setTaskAdvice(null);
+    adviceRequested.current = false;
     onScheduleUpdated(newSchedule);
   }
 
@@ -89,7 +106,7 @@ export default function SchedulePage({ schedule, onScheduleUpdated, onReset }) {
     {selectedTask && (
       <TaskDetailModal
         task={selectedTask}
-        advice={taskAdvice[selectedTask.id]}
+        advice={selectedAdvice}
         note={taskNotes[selectedTask.id] || ""}
         onNoteChange={handleNoteChange}
         onClose={() => setSelectedTask(null)}

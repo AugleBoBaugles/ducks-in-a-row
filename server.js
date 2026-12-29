@@ -5,7 +5,7 @@
 //   1. Serve the React frontend build (or proxy in dev — see client/vite.config.js)
 //   2. POST /transcribe — receives audio, runs Whisper + LLM, returns response
 //   3. POST /tts       — takes text, returns Google TTS audio as base64
-//   4. POST /advice    — returns Mortimer's tips for a task
+//   4. POST /advice    — returns Mortimer's tips for every task in one call
 //
 // Every API route is rate limited and counted against a daily budget
 // (middleware/usageLimits.js) so a public deployment can't drain the host's keys.
@@ -50,6 +50,8 @@ const MAX_TTS_CHARS      = 600;             // duck replies are short by design
 const MAX_HISTORY_TURNS  = 15;              // user+duck exchanges per session
 const MAX_SESSIONS       = 500;             // oldest sessions are dropped first
 const SESSION_TTL_MS     = 60 * 60 * 1000;  // idle sessions expire after 1 hour
+const MAX_ADVICE_TASKS   = 12;
+const MAX_TASK_NAME_CHARS = 100;
 
 // Sent to the client on unexpected failures. Real details go to the server log.
 const GENERIC_ERROR = "The duck is having trouble right now. Try again in a moment.";
@@ -212,21 +214,39 @@ app.post("/transcribe", uploadAudio, async (req, res) => {
 
 // -----------------------------------------------------------------------------
 // POST /advice
-// Returns Mortimer's advice on a specific task.
+// Returns Mortimer's advice for every task in the plan with ONE LLM call.
+// The client calls this once per schedule, the first time a task is opened.
 //
-// Request:  JSON body { taskName, priority, duration }
-// Response: { advice: string }
+// Request:  JSON body { tasks: [{ id, name, priority, duration }, ...] }
+// Response: { advice: { [taskId]: string[] } }  — 3 short bullets per task
 // -----------------------------------------------------------------------------
 app.post("/advice", async (req, res) => {
-  const { taskName, priority, duration } = req.body;
-  if (!taskName) return res.status(400).json({ error: "taskName is required." });
+  const { tasks } = req.body || {};
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return res.status(400).json({ error: "tasks must be a non-empty array." });
+  }
+
+  // Keep the prompt small: cap the number of tasks and the length of each name.
+  const cleanTasks = tasks
+    .slice(0, MAX_ADVICE_TASKS)
+    .filter((t) => t && typeof t.name === "string" && t.name.trim())
+    .map((t) => ({
+      id: String(t.id),
+      name: t.name.trim().slice(0, MAX_TASK_NAME_CHARS),
+      priority: ["high", "medium", "low"].includes(t.priority) ? t.priority : "medium",
+      duration: Number.isFinite(Number(t.duration)) ? Math.round(Number(t.duration)) : 30,
+    }));
+
+  if (cleanTasks.length === 0) {
+    return res.status(400).json({ error: "No valid tasks provided." });
+  }
 
   if (!groqBudget.tryConsume()) {
     return res.status(429).json({ error: RESTING_MESSAGE });
   }
 
   try {
-    const advice = await getTaskAdvice(taskName, priority || "medium", duration || 30);
+    const advice = await getTaskAdvice(cleanTasks);
     res.json({ advice });
   } catch (err) {
     console.error("Advice error:", err.message);

@@ -17,7 +17,7 @@ vi.mock("groq-sdk", () => ({
   }),
 }));
 
-const { askRubberDucky } = await import("../../services/rubberDucky.js");
+const { askRubberDucky, getTaskAdvice } = await import("../../services/rubberDucky.js");
 
 // Helper — wraps a JSON-serialised string in the shape the Groq API returns.
 // The model is in JSON mode so content is always a JSON string.
@@ -101,5 +101,45 @@ describe("askRubberDucky", () => {
     mockCreate.mockRejectedValue(new Error("Model unavailable"));
 
     await expect(askRubberDucky("Hello", [])).rejects.toThrow("Model unavailable");
+  });
+});
+
+describe("getTaskAdvice", () => {
+  const tasks = [
+    { id: "1", name: "Study", priority: "high", duration: 90 },
+    { id: "2", name: "Laundry", priority: "low", duration: 30 },
+  ];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("gets advice for every task in a single LLM call", async () => {
+    mockCreate.mockResolvedValue(mockReply({ advice: {
+      "1": ["Silence your phone first.", "Review notes before new material.", "Take the break seriously."],
+      "2": ["Start a load before studying.", "Fold while it is warm.", "Do not overthink socks."],
+    } }));
+
+    const advice = await getTaskAdvice(tasks);
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(advice["1"]).toHaveLength(3);
+    expect(advice["2"][0]).toBe("Start a load before studying.");
+  });
+
+  it("returns an empty list for tasks the model skipped", async () => {
+    mockCreate.mockResolvedValue(mockReply({ advice: { "1": ["One.", "Two.", "Three."] } }));
+
+    const advice = await getTaskAdvice(tasks);
+
+    expect(advice["2"]).toEqual([]);
+  });
+
+  it("returns empty lists when the model returns invalid JSON", async () => {
+    mockCreate.mockResolvedValue({ choices: [{ message: { content: "not json" } }] });
+
+    const advice = await getTaskAdvice(tasks);
+
+    expect(advice).toEqual({ "1": [], "2": [] });
   });
 });

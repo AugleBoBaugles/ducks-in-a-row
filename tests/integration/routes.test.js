@@ -23,6 +23,7 @@ vi.mock("../../services/rubberDucky.js", () => ({
     reply: "What time do you want to start?",
     schedule: null,
   }),
+  getTaskAdvice: vi.fn().mockResolvedValue({ "1": ["Start with the hardest part."] }),
 }));
 
 vi.mock("../../services/tts.js", () => ({
@@ -31,7 +32,7 @@ vi.mock("../../services/tts.js", () => ({
 
 // Import the mocked service functions so individual tests can override them
 const { transcribeAudio } = await import("../../services/transcription.js");
-const { askRubberDucky } = await import("../../services/rubberDucky.js");
+const { askRubberDucky, getTaskAdvice } = await import("../../services/rubberDucky.js");
 const { groqBudget, ttsCharBudget } = await import("../../middleware/usageLimits.js");
 const { synthesizeSpeech } = await import("../../services/tts.js");
 
@@ -219,5 +220,43 @@ describe("POST /tts", () => {
     ttsCharBudget.reset();
     expect(res.status).toBe(429);
     expect(synthesizeSpeech).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /advice", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getTaskAdvice.mockResolvedValue({ "1": ["Start with the hardest part."] });
+  });
+
+  it("returns advice for all tasks from a single service call", async () => {
+    const res = await request(app)
+      .post("/advice")
+      .send({ tasks: [
+        { id: 1, name: "Study", priority: "high", duration: 90 },
+        { id: 2, name: "Laundry", priority: "low", duration: 30 },
+      ] });
+
+    expect(res.status).toBe(200);
+    expect(res.body.advice["1"]).toEqual(["Start with the hardest part."]);
+    expect(getTaskAdvice).toHaveBeenCalledTimes(1);
+    expect(getTaskAdvice.mock.calls[0][0]).toHaveLength(2);
+  });
+
+  it("caps the number of tasks and the length of task names", async () => {
+    const tasks = Array.from({ length: 30 }, (_, i) => ({ id: i, name: "x".repeat(500) }));
+
+    await request(app).post("/advice").send({ tasks });
+
+    const sent = getTaskAdvice.mock.calls[0][0];
+    expect(sent).toHaveLength(12);
+    expect(sent[0].name).toHaveLength(100);
+    expect(sent[0].priority).toBe("medium");
+  });
+
+  it("returns 400 when tasks is missing or empty", async () => {
+    expect((await request(app).post("/advice").send({})).status).toBe(400);
+    expect((await request(app).post("/advice").send({ tasks: [] })).status).toBe(400);
+    expect(getTaskAdvice).not.toHaveBeenCalled();
   });
 });

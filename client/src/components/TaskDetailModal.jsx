@@ -1,11 +1,11 @@
 // TaskDetailModal.jsx
 // Shown when a user clicks a task name in the TodoList.
 // Displays task metadata, an editable notes field, and Mortimer's advice
-// fetched from /advice on open.
+// (fetched for the whole plan at once by SchedulePage).
 //
 // Props:
 //   task         — { id, name, priority, duration, completed }
-//   advice       — Mortimer's pre-fetched advice string (undefined while loading)
+//   advice       — Mortimer's advice bullets (string[]); undefined while loading
 //   note         — current note string for this task
 //   onNoteChange — called with (taskId, newNote) when the note is edited
 //   onClose      — called when the modal should close
