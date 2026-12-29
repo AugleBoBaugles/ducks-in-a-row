@@ -20,9 +20,10 @@ export default defineConfig({
   webServer: [
     {
       // Start the Express backend first
+      // Not NODE_ENV=test: server.js skips listen() in that mode (for Vitest).
+      // The tests mock every API route in the browser, so no real calls are made.
       command: "node server.js",
       port: 3000,
-      env: { NODE_ENV: "test" },
       reuseExistingServer: !process.env.CI,
     },
     {

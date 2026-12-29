@@ -137,7 +137,7 @@ test("shows the duck and intro text on load", async ({ page }) => {
   await page.goto("/");
 
   await expect(page.getByRole("button", { name: /start speaking/i })).toBeVisible();
-  await expect(page.getByText("click the duck to begin")).toBeVisible();
+  await expect(page.getByText("click to speak — click again to stop")).toBeVisible();
 });
 
 test("hides intro text and shows Listening status after clicking duck", async ({ page }) => {
@@ -148,7 +148,7 @@ test("hides intro text and shows Listening status after clicking duck", async ({
 
   await page.getByRole("button", { name: /start speaking/i }).click();
 
-  await expect(page.getByText("click the duck to begin")).not.toBeVisible();
+  await expect(page.getByText("click to speak — click again to stop")).not.toBeVisible();
   await expect(page.getByText("Listening...")).toBeVisible();
 });
 
