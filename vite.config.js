@@ -4,7 +4,7 @@
 // root: "client" tells Vite to treat client/ as the web root — so index.html,
 // public/, and src/ are all found relative to client/.
 //
-// In dev, the proxy forwards /transcribe and /tts calls to the Express server
+// In dev, the proxy forwards API calls (/transcribe, /chat, /tts, /advice) to the Express server
 // on port 3000, avoiding CORS issues when the two servers run side by side.
 
 import { defineConfig } from "vite";
@@ -17,6 +17,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/transcribe": "http://localhost:3000",
+      "/chat":       "http://localhost:3000",
       "/tts":        "http://localhost:3000",
       "/advice":     "http://localhost:3000",
     },

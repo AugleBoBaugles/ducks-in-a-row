@@ -175,6 +175,54 @@ describe("POST /transcribe", () => {
   });
 });
 
+describe("POST /chat", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    askRubberDucky.mockResolvedValue({ reply: "What time do you want to start?", schedule: null });
+  });
+
+  it("replies to typed text without calling Whisper", async () => {
+    const res = await request(app).post("/chat").send({ text: "I need to study." });
+
+    expect(res.status).toBe(200);
+    expect(res.body.text).toBe("I need to study.");
+    expect(res.body.ducky).toBe("What time do you want to start?");
+    expect(res.body.sessionId).toBeDefined();
+    expect(transcribeAudio).not.toHaveBeenCalled();
+  });
+
+  it("shares conversation history with spoken turns in the same session", async () => {
+    await request(app)
+      .post("/transcribe")
+      .set("X-Session-Id", "mixed-session-1")
+      .attach("audio", FAKE_AUDIO, { filename: "r.webm", contentType: "audio/webm" });
+
+    await request(app)
+      .post("/chat")
+      .set("X-Session-Id", "mixed-session-1")
+      .send({ text: "Also laundry." });
+
+    const chatHistory = askRubberDucky.mock.calls[1][1];
+    expect(chatHistory).toHaveLength(2);
+  });
+
+  it("returns 400 for empty text and 413 for overly long text", async () => {
+    expect((await request(app).post("/chat").send({ text: "   " })).status).toBe(400);
+    expect((await request(app).post("/chat").send({ text: "a".repeat(501) })).status).toBe(413);
+    expect(askRubberDucky).not.toHaveBeenCalled();
+  });
+
+  it("returns 429 once the daily Groq budget is spent", async () => {
+    while (groqBudget.tryConsume()) { /* drain */ }
+
+    const res = await request(app).post("/chat").send({ text: "Hello duck." });
+
+    groqBudget.reset();
+    expect(res.status).toBe(429);
+    expect(askRubberDucky).not.toHaveBeenCalled();
+  });
+});
+
 describe("POST /tts", () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -6,6 +6,7 @@
 //   2. POST /transcribe — receives audio, runs Whisper + LLM, returns response
 //   3. POST /tts       — takes text, returns Google TTS audio as base64
 //   4. POST /advice    — returns Mortimer's tips for every task in one call
+//   5. POST /chat      — typed message instead of audio; same reply as /transcribe
 //
 // Every API route is rate limited and counted against a daily budget
 // (middleware/usageLimits.js) so a public deployment can't drain the host's keys.
@@ -50,6 +51,7 @@ const MAX_TTS_CHARS      = 600;             // duck replies are short by design
 const MAX_HISTORY_TURNS  = 15;              // user+duck exchanges per session
 const MAX_SESSIONS       = 500;             // oldest sessions are dropped first
 const SESSION_TTL_MS     = 60 * 60 * 1000;  // idle sessions expire after 1 hour
+const MAX_CHAT_CHARS     = 500;             // typed messages to the duck
 const MAX_ADVICE_TASKS   = 12;
 const MAX_TASK_NAME_CHARS = 100;
 
@@ -106,11 +108,67 @@ setInterval(pruneIdleSessions, 10 * 60 * 1000).unref();
 app.use(express.json({ limit: "16kb" }));
 
 // Rate limit every API route per visitor IP.
-app.use(["/transcribe", "/tts", "/advice"], perIpLimiter);
+app.use(["/transcribe", "/chat", "/tts", "/advice"], perIpLimiter);
 
 // Serve the built React app from client/dist in production.
 // In dev, Vite runs on its own port and proxies API requests here.
 app.use(express.static(path.join(__dirname, "client", "dist")));
+
+
+// -----------------------------------------------------------------------------
+// CONVERSATION HELPERS
+// Shared by /transcribe (spoken) and /chat (typed) so both behave the same.
+// -----------------------------------------------------------------------------
+
+// Retrieve or create a session ID. The client sends X-Session-Id after the
+// first request; on first contact the header won't be present so we create one.
+// Ignore anything that isn't a reasonable ID so headers can't bloat memory.
+function resolveSession(req) {
+  const headerId = req.headers["x-session-id"];
+  const sessionId = typeof headerId === "string" && /^[\w-]{8,64}$/.test(headerId)
+    ? headerId
+    : randomUUID();
+  return { sessionId, history: sessions.get(sessionId)?.history || [] };
+}
+
+// Checks run before any API call, so a refused request costs nothing.
+// Sends the response and returns true if the request should stop here.
+function refuseIfOverLimits(res, sessionId, history) {
+  // Long conversations cost more per turn (the whole history is resent).
+  if (history.length >= MAX_HISTORY_TURNS * 2) {
+    res.json({
+      text: "",
+      ducky: "We have talked a long while. Start over, and we will begin fresh.",
+      schedule: null,
+      sessionId,
+    });
+    return true;
+  }
+  // Count this request against today's budget for the host's Groq key.
+  if (!groqBudget.tryConsume()) {
+    res.status(429).json({ error: RESTING_MESSAGE });
+    return true;
+  }
+  return false;
+}
+
+// Text + history → duck reply + optional schedule. Saves the turn to the
+// session and returns the response body for the client.
+async function converse(sessionId, history, text) {
+  console.log(`[${sessionId.slice(0, 8)}] Consulting the duck...`);
+  const { reply, schedule } = await askRubberDucky(text, history);
+  console.log(`[${sessionId.slice(0, 8)}] Duck says: "${reply}"`);
+  if (schedule) console.log(`[${sessionId.slice(0, 8)}] Schedule ready!`);
+
+  // Append this turn so the next request has full context of what was said.
+  saveSession(sessionId, [
+    ...history,
+    { role: "user",      content: text  },
+    { role: "assistant", content: reply },
+  ]);
+
+  return { text, ducky: reply, schedule, sessionId };
+}
 
 
 // -----------------------------------------------------------------------------
@@ -142,30 +200,8 @@ app.post("/transcribe", uploadAudio, async (req, res) => {
     return res.status(400).json({ error: "No audio file uploaded." });
   }
 
-  // Retrieve or create a session ID. The client sends X-Session-Id after the
-  // first request; on first contact the header won't be present so we create one.
-  // Ignore anything that isn't a reasonable ID so headers can't bloat memory.
-  const headerId = req.headers["x-session-id"];
-  const sessionId = typeof headerId === "string" && /^[\w-]{8,64}$/.test(headerId)
-    ? headerId
-    : randomUUID();
-  const history = sessions.get(sessionId)?.history || [];
-
-  // Long conversations cost more per turn (the whole history is resent), so
-  // cap them. Checked before calling any API so it costs nothing.
-  if (history.length >= MAX_HISTORY_TURNS * 2) {
-    return res.json({
-      text: "",
-      ducky: "We have talked a long while. Start over, and we will begin fresh.",
-      schedule: null,
-      sessionId,
-    });
-  }
-
-  // Count this request against today's budget for the host's Groq key.
-  if (!groqBudget.tryConsume()) {
-    return res.status(429).json({ error: RESTING_MESSAGE });
-  }
+  const { sessionId, history } = resolveSession(req);
+  if (refuseIfOverLimits(res, sessionId, history)) return;
 
   try {
     // Step 1: Speech → Text
@@ -189,23 +225,39 @@ app.post("/transcribe", uploadAudio, async (req, res) => {
     }
 
     // Step 2: Text + history → Duck response + optional schedule
-    console.log(`[${sessionId.slice(0, 8)}] Consulting the duck...`);
-    const { reply, schedule } = await askRubberDucky(text, history);
-    console.log(`[${sessionId.slice(0, 8)}] Duck says: "${reply}"`);
-    if (schedule) console.log(`[${sessionId.slice(0, 8)}] Schedule ready!`);
-
-    // Step 3: Append this turn to the session history so the next request
-    // has full context of what was said before.
-    saveSession(sessionId, [
-      ...history,
-      { role: "user",      content: text  },
-      { role: "assistant", content: reply },
-    ]);
-
-    res.json({ text, ducky: reply, schedule, sessionId });
+    res.json(await converse(sessionId, history, text));
 
   } catch (err) {
     // Log the real error, but don't send provider error details to the public.
+    console.error(`[${sessionId.slice(0, 8)}] Error:`, err.message);
+    res.status(500).json({ error: GENERIC_ERROR });
+  }
+});
+
+
+// -----------------------------------------------------------------------------
+// POST /chat
+// Typed alternative to /transcribe: same session, same duck, no Whisper.
+//
+// Request:  JSON body { text: string }, header X-Session-Id: <uuid>
+// Response: { text, ducky, schedule, sessionId }  — same shape as /transcribe
+// -----------------------------------------------------------------------------
+app.post("/chat", async (req, res) => {
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text) {
+    return res.status(400).json({ error: "Say something first." });
+  }
+  if (text.length > MAX_CHAT_CHARS) {
+    return res.status(413).json({ error: `Keep it under ${MAX_CHAT_CHARS} characters.` });
+  }
+
+  const { sessionId, history } = resolveSession(req);
+  if (refuseIfOverLimits(res, sessionId, history)) return;
+
+  try {
+    console.log(`[${sessionId.slice(0, 8)}] User typed: "${text}"`);
+    res.json(await converse(sessionId, history, text));
+  } catch (err) {
     console.error(`[${sessionId.slice(0, 8)}] Error:`, err.message);
     res.status(500).json({ error: GENERIC_ERROR });
   }
